@@ -1851,9 +1851,10 @@ type Client struct {
 
 	serverAddr netip.Addr
 
-	startMu sync.Mutex      // guards key, started, and the one-time startup work
+	startMu sync.Mutex      // guards key, started, closed, and the one-time startup work
 	key     key.NodePrivate // the effective node identity; Key or generated
 	started bool
+	closed  bool
 
 	upDone atomic.Bool // whether the server has meowed us at least once
 }
@@ -2003,10 +2004,24 @@ func (c *Client) PublicKey() key.NodePublic {
 func (c *Client) Close() error {
 	c.startMu.Lock()
 	defer c.startMu.Unlock()
+	c.closed = true
 	if c.lb == nil {
 		return nil // never used
 	}
 	return c.lb.Close()
+}
+
+// Status returns the client's current WireGuard and DERP connection status,
+// or nil if the client has not been started or has been closed.
+// Its Peer map contains the server entry; CurAddr, PeerRelay, and Relay show
+// whether traffic is currently direct or relayed.
+func (c *Client) Status() *ipnstate.Status {
+	c.startMu.Lock()
+	defer c.startMu.Unlock()
+	if !c.started || c.closed || c.lb == nil {
+		return nil
+	}
+	return c.lb.Status()
 }
 
 // PingResult is the result of a successful [Client.Ping] call.

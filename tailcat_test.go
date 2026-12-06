@@ -395,6 +395,59 @@ func TestStatusReportsPeers(t *testing.T) {
 	t.Logf("peer %v: CurAddr=%q Relay=%q", c.PublicKey(), ps.CurAddr, ps.Relay)
 }
 
+func TestClientStatus(t *testing.T) {
+	dm := integration.RunDERPAndSTUN(t, mkLogger(t, "derpstun"), "127.0.0.1")
+	reg := dm.Regions[1]
+	if reg == nil {
+		t.Fatal("no region 1 in derpmap")
+	}
+
+	s := &Server{Key: key.NewNode(), Logf: mkLogger(t, "server"), Region: reg}
+	t.Cleanup(func() { s.Close() })
+	if err := s.Start(); err != nil {
+		t.Fatalf("server Start: %v", err)
+	}
+
+	c := &Client{Server: s.TailcatAddr(), Logf: mkLogger(t, "client")}
+	t.Cleanup(func() { c.Close() })
+	if st := c.Status(); st != nil {
+		t.Fatalf("Status() before start = %v, want nil", st)
+	}
+
+	s.AddAllowedClient(c.PublicKey())
+	PingForTest(t, s, c)
+
+	st := c.Status()
+	if st == nil {
+		t.Fatal("Status() after ping = nil, want non-nil")
+	}
+	if len(st.Peer) != 1 {
+		t.Fatalf("Status().Peer len = %d, want 1", len(st.Peer))
+	}
+	ps, ok := st.Peer[s.Key.Public()]
+	if !ok {
+		t.Fatalf("Status().Peer has no entry for server %v", s.Key.Public())
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for ps.CurAddr == "" && ps.Relay == "" {
+		if time.Now().After(deadline) {
+			t.Fatalf("client peer status has neither CurAddr nor Relay: %v", logger.AsJSON(ps))
+		}
+		time.Sleep(10 * time.Millisecond)
+		if ps, ok = c.Status().Peer[s.Key.Public()]; !ok {
+			t.Fatalf("server %v disappeared from client Status().Peer", s.Key.Public())
+		}
+	}
+	t.Logf("client->server: CurAddr=%q Relay=%q", ps.CurAddr, ps.Relay)
+
+	if err := c.Close(); err != nil {
+		t.Fatalf("client Close: %v", err)
+	}
+	if st := c.Status(); st != nil {
+		t.Fatalf("Status() after close = %v, want nil", st)
+	}
+}
+
 func TestUDP(t *testing.T) {
 	dm := integration.RunDERPAndSTUN(t, mkLogger(t, "derpstun"), "127.0.0.1")
 	reg := dm.Regions[1]
