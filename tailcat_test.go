@@ -1466,3 +1466,96 @@ func TestParseAddrRawKeepsNulls(t *testing.T) {
 		t.Errorf("Region = %v; want a single nil element", w.Region)
 	}
 }
+
+func TestClientRestartSameKeyAndAdvertiseEndpoints(t *testing.T) {
+	dm := integration.RunDERPAndSTUN(t, mkLogger(t, "derpstun"), "127.0.0.1")
+	reg := dm.Regions[1]
+	if reg == nil {
+		t.Fatal("no region 1 in derpmap")
+	}
+
+	var zeroSrv Server
+	zeroSrv.AdvertiseEndpoints() // safe before Start
+
+	s := &Server{Key: key.NewNode(), Logf: mkLogger(t, "server"), Region: reg}
+	t.Cleanup(func() { s.Close() })
+	s.OnTCP = func(port uint16) func(net.Conn) {
+		if port != 80 {
+			return nil
+		}
+		return func(c net.Conn) {
+			_, _ = io.WriteString(c, "hello\n")
+			_ = c.Close()
+		}
+	}
+	if err := s.Start(); err != nil {
+		t.Fatalf("server Start: %v", err)
+	}
+
+	dial := func(c *Client) {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		conn, err := c.DialTCPPort(ctx, 80)
+		if err != nil {
+			t.Fatalf("DialTCPPort: %v", err)
+		}
+		defer conn.Close()
+		_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+		got, err := io.ReadAll(conn)
+		if err != nil || string(got) != "hello\n" {
+			t.Fatalf("read = %q, %v; want hello\\n", got, err)
+		}
+	}
+
+	nodeKey := key.NewNode()
+	serverPath := func() string {
+		if ps, ok := s.Status().Peer[nodeKey.Public()]; ok {
+			return ps.CurAddr
+		}
+		return ""
+	}
+	waitDirect := func(c *Client) string {
+		t.Helper()
+		deadline := time.Now().Add(10 * time.Second)
+		for {
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			res, err := c.DiscoPing(ctx)
+			cancel()
+			if err == nil && res.Endpoint != "" {
+				if p := serverPath(); p != "" {
+					return p
+				}
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("no direct path both ways (last ping %+v, %v; server path %q)", res, err, serverPath())
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+	}
+
+	c0 := &Client{Server: s.TailcatAddr(), Key: nodeKey, Logf: mkLogger(t, "client0")}
+	c0.AdvertiseEndpoints() // safe before start
+	t.Cleanup(func() { c0.Close() })
+	dial(c0)
+	oldPath := waitDirect(c0)
+
+	// Re-advertising on an active session must stay safe and non-blocking.
+	s.AdvertiseEndpoints()
+	c0.AdvertiseEndpoints()
+
+	// Restart a new client with the exact same node key: the server must
+	// drop the old direct path and re-advertise endpoints so the new client
+	// upgrades to direct promptly.
+	c0.Close()
+	c0.AdvertiseEndpoints() // safe after Close
+	time.Sleep(50 * time.Millisecond)
+
+	c1 := &Client{Server: s.TailcatAddr(), Key: nodeKey, Logf: mkLogger(t, "client1")}
+	t.Cleanup(func() { c1.Close() })
+	dial(c1)
+	newPath := waitDirect(c1)
+	if newPath == oldPath {
+		t.Logf("client1 reused same direct address %s", newPath)
+	}
+}

@@ -174,3 +174,28 @@ func TestMeowMagicDistinct(t *testing.T) {
 		t.Error("meow magic collides with disco magic")
 	}
 }
+
+func TestMeowInstance(t *testing.T) {
+	nodeKey := key.NewNode().Public()
+	discoKey := key.NewDisco().Public()
+	old := EncodeMeowPing(nodeKey, discoKey)
+	if got := parseMeowInstance(old); got != (meowInstanceID{}) {
+		t.Errorf("instance ID of a ping without one = %x; want zero", got)
+	}
+
+	id := meowInstanceID{1, 2, 3, 4, 5, 6, 7, 8}
+	pkt := appendMeowInstance(old, id)
+	if !IsMeowPacket(pkt) {
+		t.Fatal("IsMeowPacket rejected a ping with an instance ID")
+	}
+	gotNode, gotDisco, ok := ParseMeowPing(pkt)
+	if !ok {
+		t.Fatal("ParseMeowPing rejected a ping with an instance ID")
+	}
+	if gotNode != nodeKey || gotDisco != discoKey {
+		t.Error("instance ID changed the parsed keys")
+	}
+	if got := parseMeowInstance(pkt); got != id {
+		t.Errorf("parseMeowInstance = %x; want %x", got, id)
+	}
+}
