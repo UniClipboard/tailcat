@@ -363,6 +363,10 @@ type locoBackend struct {
 	eps            []netip.AddrPort        // our current local UDP endpoints, sorted
 	epsAdvertised  bool                    // whether the current eps were sent to all peers
 	closeOnce      sync.Once
+	closed         atomic.Bool
+
+	networkAdvertiseMu    sync.Mutex
+	networkAdvertiseTimer *time.Timer
 }
 
 func (b *locoBackend) derpRegionID() tailcfg.DERPRegionID {
@@ -377,6 +381,13 @@ func (b *locoBackend) derpRegionID() tailcfg.DERPRegionID {
 
 func (b *locoBackend) Close() error {
 	b.closeOnce.Do(func() {
+		b.closed.Store(true)
+		b.networkAdvertiseMu.Lock()
+		if b.networkAdvertiseTimer != nil {
+			b.networkAdvertiseTimer.Stop()
+			b.networkAdvertiseTimer = nil
+		}
+		b.networkAdvertiseMu.Unlock()
 		if b.ns != nil {
 			b.ns.Close()
 		}
@@ -397,12 +408,31 @@ func (b *locoBackend) Close() error {
 }
 
 // notifyNetworkChanged refreshes the network monitor after a host-reported
-// network transition. On Android the OS monitor polls only every ten minutes,
-// so the host must inject the event after updating its default route.
+// network transition, then re-advertises the current endpoints once netmon has
+// had time to rebind. This also recovers direct discovery after a same-subnet
+// roam that leaves the advertised endpoint list unchanged.
 func (b *locoBackend) notifyNetworkChanged() {
+	if b.closed.Load() {
+		return
+	}
 	if m, ok := b.sys.NetMon.GetOK(); ok {
 		m.InjectEvent()
 	}
+	const advertiseDelay = 2 * time.Second
+	b.networkAdvertiseMu.Lock()
+	defer b.networkAdvertiseMu.Unlock()
+	if b.closed.Load() {
+		return
+	}
+	if b.networkAdvertiseTimer != nil {
+		return
+	}
+	b.networkAdvertiseTimer = time.AfterFunc(advertiseDelay, func() {
+		b.networkAdvertiseMu.Lock()
+		b.networkAdvertiseTimer = nil
+		b.networkAdvertiseMu.Unlock()
+		b.advertiseEndpoints()
+	})
 }
 
 // EndpointAdvertisement reports only counts from one attempt to send local UDP
@@ -1563,6 +1593,9 @@ func (b *locoBackend) reportEndpointAdvertisement(result EndpointAdvertisement) 
 // receive back. It's called whenever our endpoints change and when a
 // peer first completes the meow handshake, and is idempotent.
 func (b *locoBackend) advertiseEndpoints() {
+	if b.closed.Load() {
+		return
+	}
 	b.mu.Lock()
 	eps := slices.Clone(b.eps)
 	var peers []tailcfg.NodeView
@@ -2135,7 +2168,7 @@ func (c *Client) AdvertiseEndpoints() {
 
 // NotifyNetworkChanged refreshes the client's network monitor after the host
 // reports a network transition. It has no effect before start or after Close.
-// Endpoint changes are advertised by the engine status callback.
+// It also re-advertises the current endpoints after the network settles.
 func (c *Client) NotifyNetworkChanged() {
 	c.startMu.Lock()
 	lb := c.lb
@@ -2653,7 +2686,7 @@ func (s *Server) AdvertiseEndpoints() {
 
 // NotifyNetworkChanged refreshes the server's network monitor after the host
 // reports a network transition. It has no effect before Start or after Close.
-// Endpoint changes are advertised by the engine status callback.
+// It also re-advertises the current endpoints after the network settles.
 func (s *Server) NotifyNetworkChanged() {
 	s.startMu.Lock()
 	lb := s.lb
