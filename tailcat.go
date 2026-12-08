@@ -395,6 +395,15 @@ func (b *locoBackend) Close() error {
 	return nil
 }
 
+// notifyNetworkChanged refreshes the network monitor after a host-reported
+// network transition. On Android the OS monitor polls only every ten minutes,
+// so the host must inject the event after updating its default route.
+func (b *locoBackend) notifyNetworkChanged() {
+	if m, ok := b.sys.NetMon.GetOK(); ok {
+		m.InjectEvent()
+	}
+}
+
 // Server listens for clients over a WireGuard tunnel relayed through DERP.
 // Incoming TCP connections and UDP flows are dispatched via the OnTCP/OnUDP
 // callbacks (for traffic addressed to the server itself) and their Forward
@@ -1541,6 +1550,7 @@ func (b *locoBackend) advertiseEndpoints() {
 	}
 	b.mu.Unlock()
 	if len(eps) == 0 || len(peers) == 0 {
+		b.logf("endpoint advertisement skipped: endpoints=%d peers=%d", len(eps), len(peers))
 		return
 	}
 	payload := (&disco.CallMeMaybe{MyNumber: eps}).AppendMarshal(nil)
@@ -1548,6 +1558,9 @@ func (b *locoBackend) advertiseEndpoints() {
 	mc := b.sys.MagicSock.Get()
 	regionID := b.derpRegionID()
 	allSent := true
+	sentCount := 0
+	errorCount := 0
+	deferredCount := 0
 	for _, p := range peers {
 		// Frame and seal the message the same way magicsock's
 		// sendDiscoMessage does, so the peer's stock magicsock
@@ -1559,11 +1572,15 @@ func (b *locoBackend) advertiseEndpoints() {
 		sent, err := mc.SendDERPPacketTo(p.Key(), regionID, pkt)
 		if err != nil {
 			allSent = false
-			b.logf("advertiseEndpoints to %v: %v", p.Key().ShortString(), err)
+			errorCount++
 		} else if !sent {
 			allSent = false
+			deferredCount++
+		} else {
+			sentCount++
 		}
 	}
+	b.logf("endpoint advertisement: endpoints=%d peers=%d sent=%d errors=%d deferred=%d", len(eps), len(peers), sentCount, errorCount, deferredCount)
 	if allSent {
 		b.mu.Lock()
 		if slices.Equal(b.eps, eps) {
@@ -2088,6 +2105,19 @@ func (c *Client) AdvertiseEndpoints() {
 	}
 }
 
+// NotifyNetworkChanged refreshes the client's network monitor after the host
+// reports a network transition. It has no effect before start or after Close.
+// Endpoint changes are advertised by the engine status callback.
+func (c *Client) NotifyNetworkChanged() {
+	c.startMu.Lock()
+	lb := c.lb
+	ok := c.started && !c.closed && lb != nil
+	c.startMu.Unlock()
+	if ok {
+		lb.notifyNetworkChanged()
+	}
+}
+
 // PingResult is the result of a successful [Client.Ping] call.
 type PingResult struct {
 	// Latency is the round-trip time for the meow/meowed handshake
@@ -2591,6 +2621,18 @@ func (s *Server) AdvertiseEndpoints() {
 		return
 	}
 	go s.lb.advertiseEndpoints()
+}
+
+// NotifyNetworkChanged refreshes the server's network monitor after the host
+// reports a network transition. It has no effect before Start or after Close.
+// Endpoint changes are advertised by the engine status callback.
+func (s *Server) NotifyNetworkChanged() {
+	s.startMu.Lock()
+	lb := s.lb
+	s.startMu.Unlock()
+	if lb != nil {
+		lb.notifyNetworkChanged()
+	}
 }
 
 // discoPrivateForNode deterministically derives a path-discovery key from a
