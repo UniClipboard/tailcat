@@ -364,6 +364,8 @@ type locoBackend struct {
 	epsAdvertised  bool                    // whether the current eps were sent to all peers
 	closeOnce      sync.Once
 	closed         atomic.Bool
+	closedCh       chan struct{}
+	probeMu        sync.RWMutex // keeps probe setup from racing engine shutdown
 
 	networkAdvertiseMu    sync.Mutex
 	networkAdvertiseTimer *time.Timer
@@ -382,8 +384,11 @@ func (b *locoBackend) derpRegionID() tailcfg.DERPRegionID {
 }
 
 func (b *locoBackend) Close() error {
+	b.probeMu.Lock()
+	defer b.probeMu.Unlock()
 	b.closeOnce.Do(func() {
 		b.closed.Store(true)
+		close(b.closedCh)
 		b.networkAdvertiseMu.Lock()
 		if b.networkAdvertiseTimer != nil {
 			b.networkAdvertiseTimer.Stop()
@@ -1084,6 +1089,7 @@ func newLocoBackend(priv key.NodePrivate, psk PresharedKey) *locoBackend {
 	addrPrefix := netip.PrefixFrom(addr, addr.BitLen())
 	lb := &locoBackend{
 		logf:         log.Printf,
+		closedCh:     make(chan struct{}),
 		priv:         priv,
 		pub:          pub,
 		addr:         addr,
@@ -2329,6 +2335,53 @@ func (c *Client) ping(ctx context.Context) (PingResult, error) {
 	}
 }
 
+// discoPing nudges direct discovery with TSMP traffic before measuring the
+// path with a magicsock ping. It only holds probeMu while submitting the pings;
+// the response wait remains bounded by ctx or backend shutdown.
+func (b *locoBackend) discoPing(ctx context.Context, peer tailcfg.NodeView) (*ipnstate.PingResult, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	b.probeMu.RLock()
+	if b.closed.Load() {
+		b.probeMu.RUnlock()
+		return nil, net.ErrClosed
+	}
+	if peer.Addresses().Len() > 0 {
+		// A disco ping alone stays on DERP without tunnel traffic to start
+		// the call-me-maybe endpoint exchange. The TSMP reply is not needed.
+		b.sys.Engine.Get().Ping(peer.Addresses().At(0).Addr(), tailcfg.PingTSMP, 0, func(*ipnstate.PingResult) {})
+	}
+	ch := make(chan *ipnstate.PingResult, 1)
+	res := new(ipnstate.PingResult)
+	b.sys.MagicSock.Get().Ping(peer, res, 0, func(r *ipnstate.PingResult) {
+		select {
+		case ch <- r:
+		default:
+		}
+	})
+	b.probeMu.RUnlock()
+	select {
+	case <-b.closedCh:
+		return nil, net.ErrClosed
+	case r := <-ch:
+		if b.closed.Load() {
+			return nil, net.ErrClosed
+		}
+		if r == nil || r.Err != "" {
+			// Upstream error text can contain transport details.
+			return nil, errors.New("disco ping failed")
+		}
+		if r.Endpoint == "" {
+			go b.advertiseEndpoints()
+		}
+		return r, nil
+	case <-ctx.Done():
+		// Magicsock does not always invoke the callback when all pings time out.
+		return nil, ctx.Err()
+	}
+}
+
 // DiscoPing sends a disco ping to the server and reports how the pong
 // came back: the result's Endpoint field is set if it arrived over a
 // direct path, else DERPRegionID (and DERPRegionCode) say which relay
@@ -2347,38 +2400,7 @@ func (c *Client) DiscoPing(ctx context.Context) (*ipnstate.PingResult, error) {
 	if nm == nil || len(nm.Peers) == 0 {
 		return nil, errors.New("client network map has no server peer")
 	}
-	peer := nm.Peers[0]
-	if peer.Addresses().Len() > 0 {
-		// Disco pings by themselves ride DERP and never trigger the
-		// call-me-maybe endpoint exchange that tunnel traffic does
-		// (tailcat has no control plane distributing endpoints), so a
-		// pure ping loop would stay on DERP forever. Send a TSMP ping
-		// through the tunnel to nudge direct path discovery along;
-		// its reply doesn't matter.
-		c.lb.sys.Engine.Get().Ping(peer.Addresses().At(0).Addr(), tailcfg.PingTSMP, 0, func(*ipnstate.PingResult) {})
-	}
-	ch := make(chan *ipnstate.PingResult, 1)
-	res := new(ipnstate.PingResult)
-	c.lb.sys.MagicSock.Get().Ping(peer, res, 0, func(r *ipnstate.PingResult) {
-		select {
-		case ch <- r:
-		default:
-		}
-	})
-	select {
-	case r := <-ch:
-		if r.Err != "" {
-			return nil, errors.New(r.Err)
-		}
-		if r.Endpoint == "" {
-			go c.lb.advertiseEndpoints()
-		}
-		return r, nil
-	case <-ctx.Done():
-		// Magicsock never calls the callback if all its pings time
-		// out, so the context is the only bound on waiting here.
-		return nil, ctx.Err()
-	}
+	return c.lb.discoPing(ctx, nm.Peers[0])
 }
 
 // Dial opens a connection to the given network/address through the server's
@@ -2693,6 +2715,37 @@ func (c *idlePacketConn) Close() error {
 // client has a Peer entry; its CurAddr and Relay show a direct or DERP-relayed path.
 func (s *Server) Status() *ipnstate.Status {
 	return s.lb.Status()
+}
+
+// DiscoPing probes one registered client's path and nudges direct discovery.
+// peer is the client's node key, available from [Server.Status]. The result
+// contains transport details and should be reduced before logging. ctx bounds
+// the response wait; Close ends an in-flight wait.
+func (s *Server) DiscoPing(ctx context.Context, peer key.NodePublic) (*ipnstate.PingResult, error) {
+	s.startMu.Lock()
+	lb := s.lb
+	s.startMu.Unlock()
+	if lb == nil {
+		return nil, errors.New("tailcat server not started")
+	}
+	if lb.closed.Load() {
+		return nil, net.ErrClosed
+	}
+	lb.mu.Lock()
+	var target tailcfg.NodeView
+	if lb.nm != nil {
+		for _, node := range lb.nm.Peers {
+			if node.Key() == peer {
+				target = node
+				break
+			}
+		}
+	}
+	lb.mu.Unlock()
+	if !target.Valid() {
+		return nil, errors.New("tailcat server peer not found")
+	}
+	return lb.discoPing(ctx, target)
 }
 
 // AdvertiseEndpoints re-sends the server's current local UDP endpoints to all
