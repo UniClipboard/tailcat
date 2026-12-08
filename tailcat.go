@@ -367,6 +367,8 @@ type locoBackend struct {
 
 	networkAdvertiseMu    sync.Mutex
 	networkAdvertiseTimer *time.Timer
+	networkAdvertiseFirst time.Time
+	networkAdvertiseDue   time.Time
 }
 
 func (b *locoBackend) derpRegionID() tailcfg.DERPRegionID {
@@ -387,6 +389,8 @@ func (b *locoBackend) Close() error {
 			b.networkAdvertiseTimer.Stop()
 			b.networkAdvertiseTimer = nil
 		}
+		b.networkAdvertiseFirst = time.Time{}
+		b.networkAdvertiseDue = time.Time{}
 		b.networkAdvertiseMu.Unlock()
 		if b.ns != nil {
 			b.ns.Close()
@@ -408,31 +412,49 @@ func (b *locoBackend) Close() error {
 }
 
 // notifyNetworkChanged refreshes the network monitor after a host-reported
-// network transition, then re-advertises the current endpoints once netmon has
-// had time to rebind. This also recovers direct discovery after a same-subnet
+// network transition, then re-advertises the current endpoints after the last
+// event in a burst. This also recovers direct discovery after a same-subnet
 // roam that leaves the advertised endpoint list unchanged.
 func (b *locoBackend) notifyNetworkChanged() {
+	const (
+		advertiseDelay   = 2 * time.Second
+		maxAdvertiseWait = 6 * time.Second
+	)
+	b.networkAdvertiseMu.Lock()
+	defer b.networkAdvertiseMu.Unlock()
 	if b.closed.Load() {
 		return
 	}
 	if m, ok := b.sys.NetMon.GetOK(); ok {
 		m.InjectEvent()
 	}
-	const advertiseDelay = 2 * time.Second
-	b.networkAdvertiseMu.Lock()
-	defer b.networkAdvertiseMu.Unlock()
-	if b.closed.Load() {
-		return
+	now := time.Now()
+	if b.networkAdvertiseTimer == nil {
+		b.networkAdvertiseFirst = now
 	}
+	due := now.Add(advertiseDelay)
+	if latest := b.networkAdvertiseFirst.Add(maxAdvertiseWait); due.After(latest) {
+		due = latest
+	}
+	b.networkAdvertiseDue = due
 	if b.networkAdvertiseTimer != nil {
+		b.networkAdvertiseTimer.Reset(time.Until(due))
 		return
 	}
-	b.networkAdvertiseTimer = time.AfterFunc(advertiseDelay, func() {
-		b.networkAdvertiseMu.Lock()
-		b.networkAdvertiseTimer = nil
+	b.networkAdvertiseTimer = time.AfterFunc(time.Until(due), b.advertiseAfterNetworkChange)
+}
+
+func (b *locoBackend) advertiseAfterNetworkChange() {
+	b.networkAdvertiseMu.Lock()
+	if b.closed.Load() || b.networkAdvertiseTimer == nil || time.Now().Before(b.networkAdvertiseDue) {
 		b.networkAdvertiseMu.Unlock()
-		b.advertiseEndpoints()
-	})
+		return
+	}
+	b.networkAdvertiseTimer = nil
+	b.networkAdvertiseFirst = time.Time{}
+	b.networkAdvertiseDue = time.Time{}
+	b.networkAdvertiseMu.Unlock()
+	b.advertiseEndpoints()
 }
 
 // EndpointAdvertisement reports only counts from one attempt to send local UDP
