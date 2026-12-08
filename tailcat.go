@@ -331,18 +331,19 @@ func NewPrivateKey() *PrivateKey {
 // but there's no controlclient involved, because there's
 // no control plane.
 type locoBackend struct {
-	sys            tsd.System
-	priv           key.NodePrivate
-	pub            key.NodePublic
-	addr           netip.Addr
-	addrPrefix     netip.Prefix
-	ns             *netstack.Impl
-	dm             *tailcfg.DERPMap
-	logf           logger.Logf
-	serverPub      key.NodePublic  // non-zero if we're a client (server's public key)
-	serverDiscoPub key.DiscoPublic // non-zero if we're a client (server's disco key)
-	presharedKey   PresharedKey
-	isServer       bool
+	sys                     tsd.System
+	priv                    key.NodePrivate
+	pub                     key.NodePublic
+	addr                    netip.Addr
+	addrPrefix              netip.Prefix
+	ns                      *netstack.Impl
+	dm                      *tailcfg.DERPMap
+	logf                    logger.Logf
+	onEndpointAdvertisement func(EndpointAdvertisement)
+	serverPub               key.NodePublic  // non-zero if we're a client (server's public key)
+	serverDiscoPub          key.DiscoPublic // non-zero if we're a client (server's disco key)
+	presharedKey            PresharedKey
+	isServer                bool
 
 	// discoPublic returns the node's disco public key, memoized to
 	// avoid redoing the curve25519 derivation for every client that
@@ -404,6 +405,19 @@ func (b *locoBackend) notifyNetworkChanged() {
 	}
 }
 
+// EndpointAdvertisement reports only counts from one attempt to send local UDP
+// endpoints to known peers. A zero EndpointCount or PeerCount prevents sending;
+// browser builds also skip UDP advertising. ErrorCount counts send errors;
+// DeferredCount counts sends not accepted by DERP without an error. It contains
+// no addresses, node keys, or error text.
+type EndpointAdvertisement struct {
+	EndpointCount int
+	PeerCount     int
+	SentCount     int
+	ErrorCount    int
+	DeferredCount int
+}
+
 // Server listens for clients over a WireGuard tunnel relayed through DERP.
 // Incoming TCP connections and UDP flows are dispatched via the OnTCP/OnUDP
 // callbacks (for traffic addressed to the server itself) and their Forward
@@ -436,6 +450,12 @@ type Server struct {
 	// Logf is the logger used for debug messages.
 	// If nil, log.Printf is used.
 	Logf logger.Logf
+
+	// OnEndpointAdvertisement observes each endpoint advertisement attempt,
+	// including attempts skipped for lack of endpoints or peers. The callback
+	// runs on the advertising goroutine, may run concurrently, and must return
+	// promptly. Set it before Start or the first Listen call.
+	OnEndpointAdvertisement func(EndpointAdvertisement)
 
 	// Region, if non-nil, is the DERP region to use as the bootstrap
 	// relay, without fetching any DERP map.
@@ -627,6 +647,7 @@ func (s *Server) startLocked(ctx context.Context) error {
 
 	lb := newLocoBackend(priv, psk)
 	lb.logf = logf
+	lb.onEndpointAdvertisement = s.OnEndpointAdvertisement
 	lb.dm = &tailcfg.DERPMap{}
 	mak.Set(&lb.dm.Regions, reg.RegionID, reg)
 	for _, k := range s.AllowedClients {
@@ -1526,6 +1547,14 @@ func (b *locoBackend) onEngineStatus(st *wgengine.Status, err error) {
 	}
 }
 
+// reportEndpointAdvertisement emits a count-only result to the logger and host.
+func (b *locoBackend) reportEndpointAdvertisement(result EndpointAdvertisement) {
+	b.logf("endpoint advertisement: endpoints=%d peers=%d sent=%d errors=%d deferred=%d", result.EndpointCount, result.PeerCount, result.SentCount, result.ErrorCount, result.DeferredCount)
+	if b.onEndpointAdvertisement != nil {
+		b.onEndpointAdvertisement(result)
+	}
+}
+
 // advertiseEndpoints sends our current UDP endpoints to every known
 // peer in a disco CallMeMaybe message over DERP, the same message the
 // control plane flow uses in regular Tailscale. The peer's magicsock
@@ -1534,14 +1563,6 @@ func (b *locoBackend) onEngineStatus(st *wgengine.Status, err error) {
 // receive back. It's called whenever our endpoints change and when a
 // peer first completes the meow handshake, and is idempotent.
 func (b *locoBackend) advertiseEndpoints() {
-	if runtime.GOOS == "js" {
-		// In browsers this does nothing: js/wasm has no UDP, so
-		// peers disco-pinging whatever endpoints magicsock reports
-		// could never reach us. Direct browser connections would
-		// need WebRTC; see
-		// https://github.com/tailscale/tailcat/issues/4.
-		return
-	}
 	b.mu.Lock()
 	eps := slices.Clone(b.eps)
 	var peers []tailcfg.NodeView
@@ -1549,18 +1570,20 @@ func (b *locoBackend) advertiseEndpoints() {
 		peers = b.nm.Peers
 	}
 	b.mu.Unlock()
+	result := EndpointAdvertisement{EndpointCount: len(eps), PeerCount: len(peers)}
+	if runtime.GOOS == "js" {
+		// Browsers have no UDP; direct browser connections need WebRTC.
+		b.reportEndpointAdvertisement(result)
+		return
+	}
 	if len(eps) == 0 || len(peers) == 0 {
-		b.logf("endpoint advertisement skipped: endpoints=%d peers=%d", len(eps), len(peers))
+		b.reportEndpointAdvertisement(result)
 		return
 	}
 	payload := (&disco.CallMeMaybe{MyNumber: eps}).AppendMarshal(nil)
 	discoPriv := discoPrivateForNode(b.priv)
 	mc := b.sys.MagicSock.Get()
 	regionID := b.derpRegionID()
-	allSent := true
-	sentCount := 0
-	errorCount := 0
-	deferredCount := 0
 	for _, p := range peers {
 		// Frame and seal the message the same way magicsock's
 		// sendDiscoMessage does, so the peer's stock magicsock
@@ -1571,23 +1594,21 @@ func (b *locoBackend) advertiseEndpoints() {
 		pkt = append(pkt, discoPriv.Shared(p.DiscoKey()).Seal(payload)...)
 		sent, err := mc.SendDERPPacketTo(p.Key(), regionID, pkt)
 		if err != nil {
-			allSent = false
-			errorCount++
+			result.ErrorCount++
 		} else if !sent {
-			allSent = false
-			deferredCount++
+			result.DeferredCount++
 		} else {
-			sentCount++
+			result.SentCount++
 		}
 	}
-	b.logf("endpoint advertisement: endpoints=%d peers=%d sent=%d errors=%d deferred=%d", len(eps), len(peers), sentCount, errorCount, deferredCount)
-	if allSent {
+	if result.SentCount == result.PeerCount {
 		b.mu.Lock()
 		if slices.Equal(b.eps, eps) {
 			b.epsAdvertised = true
 		}
 		b.mu.Unlock()
 	}
+	b.reportEndpointAdvertisement(result)
 }
 
 // nodeHasAddr reports whether ip is one of n's tailcat addresses.
@@ -1900,6 +1921,12 @@ type Client struct {
 	// is used. If set, it must be set before the client's first use.
 	Logf logger.Logf
 
+	// OnEndpointAdvertisement observes each endpoint advertisement attempt,
+	// including attempts skipped for lack of endpoints or peers. The callback
+	// runs on the advertising goroutine, may run concurrently, and must return
+	// promptly. Set it before the client's first use.
+	OnEndpointAdvertisement func(EndpointAdvertisement)
+
 	// DERPMapURL, if non-empty, is an alternate URL to fetch the DERP
 	// map from when the address doesn't embed the relay details.
 	// If empty, [DefaultDERPMapURL] is used. If set, it must be set
@@ -1969,6 +1996,7 @@ func (c *Client) initLocked() error {
 	lb := newLocoBackend(c.nodeKeyLocked(), ci.PresharedKey)
 	cryptorand.Read(lb.meowInstance[:])
 	lb.logf = logf
+	lb.onEndpointAdvertisement = c.OnEndpointAdvertisement
 	lb.dm = &tailcfg.DERPMap{}
 	lb.serverPub = ci.ServerPublic.NodePublic
 	lb.serverDiscoPub = ci.ServerDiscoPublic.DiscoPublic
